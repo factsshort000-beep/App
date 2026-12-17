@@ -173,7 +173,8 @@ class AeroPulseBridge(
     fun bringTunnelUp(wgConfText: String) {
         ioExecutor.execute {
             try {
-                val parsedConfig = Config.parse(ByteArrayInputStream(wgConfText.toByteArray(Charsets.UTF_8)))
+                val sanitizedConf = sanitizeExcludedApps(wgConfText)
+                val parsedConfig = Config.parse(ByteArrayInputStream(sanitizedConf.toByteArray(Charsets.UTF_8)))
                 val tunnel = object : Tunnel {
                     override fun getName() = "aeropulse0"
                     override fun onStateChange(newState: Tunnel.State) {
@@ -187,10 +188,32 @@ class AeroPulseBridge(
                 goBackend.setState(tunnel, Tunnel.State.UP, parsedConfig)
             } catch (e: Exception) {
                 mainHandler.post {
-                    webView.evaluateJavascript("window.__onNativeVpnError && window.__onNativeVpnError('${e.message}');", null)
+                    webView.evaluateJavascript("window.__onNativeVpnError && window.__onNativeVpnError('${e.message?.replace("'", "")}');", null)
                 }
             }
         }
+    }
+
+    private fun sanitizeExcludedApps(wgConfText: String): String {
+        val pm = activity.packageManager
+        return wgConfText.lines().mapNotNull { line ->
+            if (line.trim().startsWith("ExcludedApplications", ignoreCase = true)) {
+                val value = line.substringAfter("=", "").trim()
+                val installed = value.split(",")
+                    .map { it.trim() }
+                    .filter { pkg ->
+                        pkg.isNotEmpty() && try {
+                            pm.getPackageInfo(pkg, 0)
+                            true
+                        } catch (_: Exception) {
+                            false
+                        }
+                    }
+                if (installed.isNotEmpty()) "ExcludedApplications = ${installed.joinToString(", ")}" else null
+            } else {
+                line
+            }
+        }.joinToString("\n")
     }
 
     @JavascriptInterface

@@ -1,4 +1,5 @@
 import React from 'react';
+import { detectNativeAdMobRuntime } from '../services/admobBridge';
 import type { AdMobConfig } from '../types/vpn';
 
 interface AdMobBannerSlotProps {
@@ -7,6 +8,11 @@ interface AdMobBannerSlotProps {
 
 export const AdMobBannerSlot: React.FC<AdMobBannerSlotProps> = ({ admob }) => {
   if (!admob.enabled) return null;
+
+  // Inside Android APK, MainActivity renders the live native AdMob banner at the bottom
+  if (detectNativeAdMobRuntime() === 'android_webview') {
+    return null;
+  }
 
   return (
     <aside

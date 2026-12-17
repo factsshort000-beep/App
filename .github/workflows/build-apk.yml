@@ -40,6 +40,20 @@ jobs:
           fi
           echo "Verified Java major version: $MAJOR_VER"
 
+      - name: Setup Node.js and bundle web UI into Android assets
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build bundled web UI for Android APK
+        run: |
+          npm install
+          npm run build
+          rm -rf android/app/src/main/assets/www
+          mkdir -p android/app/src/main/assets/www
+          cp -r dist/* android/app/src/main/assets/www/
+          rm -rf android/app/src/main/assets/www/assets/aistudio
+
       - name: Setup Gradle 8.10.2 (AGP 8.7.2)
         uses: gradle/actions/setup-gradle@v4
         with:
