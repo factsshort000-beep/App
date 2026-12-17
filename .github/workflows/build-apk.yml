@@ -1,34 +1,178 @@
-name: Build AeroPulse VPN Android APK
+name: Build and Publish AeroPulse VPN Debug APK
 
 on:
   push:
-    branches: [ main ]
+    branches:
+      - main
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-apk:
+    name: Build & Publish Debug APK
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up Temurin Java 17
         uses: actions/setup-java@v4
         with:
+          distribution: temurin
           java-version: '17'
-          distribution: 'temurin'
 
-      - name: Setup Gradle
+      - name: Verify Java environment
+        run: |
+          java -version
+          echo "JAVA_HOME=${JAVA_HOME:-}"
+          JAVA_VER_LINE="$(java -version 2>&1 | head -n 1)"
+          MAJOR_VER="$(echo "$JAVA_VER_LINE" | sed -E 's/.*version "([0-9]+).*/\1/')"
+          if ! [[ "$MAJOR_VER" =~ ^[0-9]+$ ]]; then
+            echo "::error::Could not detect Java major version from: $JAVA_VER_LINE"
+            exit 1
+          fi
+          if [ "$MAJOR_VER" -lt 17 ]; then
+            echo "::error::Java 17 or newer is required, detected Java $MAJOR_VER."
+            exit 1
+          fi
+          echo "Verified Java major version: $MAJOR_VER"
+
+      - name: Setup Gradle 8.10.2 (AGP 8.7.2)
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
 
-      - name: Build Debug & Release Unsigned APK
+      - name: Create temporary debug keystore
+        run: |
+          if [ ! -f "android/debug.keystore" ]; then
+            "$JAVA_HOME/bin/keytool" -genkeypair \
+              -v \
+              -keystore "android/debug.keystore" \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -dname "CN=Android Debug,O=Android,C=US" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000
+          fi
+          if [ ! -f "android/debug.keystore" ]; then
+            echo "::error::Temporary debug keystore creation failed."
+            exit 1
+          fi
+          echo "Temporary debug keystore ready."
+
+      - name: Build debug APK
         working-directory: android
-        run: gradle assembleDebug assembleRelease
+        run: gradle :app:assembleDebug --stacktrace --no-daemon
 
-      - name: Upload APK Artifacts
+      - name: Verify debug APK
+        run: |
+          APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK_PATH" ] || [ ! -s "$APK_PATH" ]; then
+            echo "::error::Expected debug APK missing or empty at $APK_PATH"
+            if [ -d "android/app/build/outputs/apk" ]; then
+              echo "Discovered APKs inside android/app/build/outputs/apk:"
+              find android/app/build/outputs/apk -type f -name "*.apk"
+            fi
+            exit 1
+          fi
+          echo "Verified APK: $APK_PATH ($(stat -c%s "$APK_PATH") bytes)"
+
+      - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AeroPulse-VPN-APKs
-          path: |
-            android/app/build/outputs/apk/debug/*.apk
-            android/app/build/outputs/apk/release/*.apk
+          name: app-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Prepare APK release asset
+        id: prepare_asset
+        run: |
+          APK_SRC="android/app/build/outputs/apk/debug/app-debug.apk"
+          STAGE_DIR="${RUNNER_TEMP}/release-asset"
+          mkdir -p "$STAGE_DIR"
+          REPO_NAME="${GITHUB_REPOSITORY##*/}"
+          SAFE_REPO="$(echo "$REPO_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+|-+$//g')"
+          if [ -z "$SAFE_REPO" ]; then
+            SAFE_REPO="aeropulse-vpn"
+          fi
+          ASSET_FILENAME="${SAFE_REPO}-debug-build-${GITHUB_RUN_NUMBER}.apk"
+          ASSET_PATH="${STAGE_DIR}/${ASSET_FILENAME}"
+          cp "$APK_SRC" "$ASSET_PATH"
+          echo "asset_path=$ASSET_PATH" >> "$GITHUB_OUTPUT"
+          echo "asset_filename=$ASSET_FILENAME" >> "$GITHUB_OUTPUT"
+          echo "Prepared release asset: $ASSET_FILENAME"
+
+      - name: Publish APK to GitHub Releases
+        id: publish_release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_PATH: ${{ steps.prepare_asset.outputs.asset_path }}
+          ASSET_FILENAME: ${{ steps.prepare_asset.outputs.asset_filename }}
+        run: |
+          gh --version
+          if [ ! -f "$ASSET_PATH" ] || [ ! -s "$ASSET_PATH" ] || [[ "$ASSET_PATH" != *.apk ]]; then
+            echo "::error::Prepared release asset is missing or invalid: $ASSET_PATH"
+            exit 1
+          fi
+
+          TAG="debug-apk-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          TITLE="Debug APK Build #${GITHUB_RUN_NUMBER}"
+          NOTES=$(cat <<EOF
+          Automatically generated **AeroPulse VPN** debug APK built by GitHub Actions.
+
+          - **Run Number:** ${GITHUB_RUN_NUMBER}
+          - **Run Attempt:** ${GITHUB_RUN_ATTEMPT}
+          - **Commit SHA:** ${GITHUB_SHA}
+          - **Artifact:** \`${ASSET_FILENAME}\`
+          - **Signing:** Temporary debug keystore (for testing only, not a Play Store release)
+          EOF
+          )
+
+          gh release create "$TAG" "$ASSET_PATH" \
+            --title "$TITLE" \
+            --notes "$NOTES" \
+            --target "${GITHUB_SHA}" \
+            --latest
+
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "release_title=$TITLE" >> "$GITHUB_OUTPUT"
+
+      - name: Report APK download result
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_OUTCOME: ${{ steps.publish_release.outcome }}
+          RELEASE_TAG: ${{ steps.publish_release.outputs.release_tag }}
+          RELEASE_TITLE: ${{ steps.publish_release.outputs.release_title }}
+          ASSET_FILENAME: ${{ steps.prepare_asset.outputs.asset_filename }}
+        run: |
+          if [ "$RELEASE_OUTCOME" = "success" ] && [ -n "$RELEASE_TAG" ]; then
+            RELEASE_URL="$(gh release view "$RELEASE_TAG" --json url --jq .url)"
+            echo "Published Release Tag: $RELEASE_TAG"
+            echo "Published Release Title: $RELEASE_TITLE"
+            echo "Direct Release URL: $RELEASE_URL"
+            echo "APK Asset Filename: $ASSET_FILENAME"
+            {
+              echo "## AeroPulse VPN Debug APK Ready"
+              echo ""
+              echo "- **Release Title:** ${RELEASE_TITLE}"
+              echo "- **Release Tag:** \`${RELEASE_TAG}\`"
+              echo "- **APK Asset:** \`${ASSET_FILENAME}\`"
+              echo "- **Download on Phone:** Open [GitHub Release](${RELEASE_URL}) and tap \`${ASSET_FILENAME}\` under **Assets**."
+              echo "- **Backup Artifact:** \`app-debug-apk\` is also available in this workflow run's Artifacts section."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::GitHub Release publishing did not succeed, but the debug APK build and 'app-debug-apk' artifact upload succeeded."
+            {
+              echo "## AeroPulse VPN Debug APK Built (Release Warning)"
+              echo ""
+              echo "⚠️ GitHub Release publishing failed, but the APK compiled cleanly."
+              echo "- **Backup Artifact:** Download \`app-debug-apk\` directly from this workflow run's **Artifacts** section."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
