@@ -1,0 +1,6 @@
+{
+  "name": "AeroPulse VPN",
+  "description": "AeroPulse VPN — Pure-white mobile-first encrypted WireGuard VPN with live AdMob integration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
